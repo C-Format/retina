@@ -6,6 +6,27 @@
     non-wrapping timeline, and yields `CodecItem`s as the client does. This is
     the receiving half of an RTSP server accepting `ANNOUNCE`/`RECORD`
     ([#89](https://github.com/scottlamb/retina/issues/89)).
+*   H.265: reject an SPS with an out-of-range
+    `log2_max_pic_order_cnt_lsb_minus4` rather than overflowing (a panic in
+    debug builds) while parsing its long-term reference pictures.
+*   H.265: reject an SPS or PPS whose scaling list data has an invalid
+    `scaling_list_delta_coef`, rather than ignoring the error and parsing the
+    rest of the set from the wrong position.
+
+## `v0.4.23` (2026-12-28)
+
+*   H.265: don't end an access unit on a prefix SEI NAL with the RTP mark bit
+    set, matching the H.264 behavior. Fixes duplicate timestamps with the
+    TP-Link Tapo C560WS. Thanks to
+    [@ithril-dev](https://github.com/ithril-dev) in
+    [#178](https://github.com/scottlamb/retina/pull/178).
+*   H.265: fix parsing of an SPS with temporal sub-layers whose profile and
+    level flags differ. Such an SPS could be rejected or misparsed.
+*   fewer read syscalls with TCP on platforms that use epoll or kqueue: don't
+    follow each read with another that finds the socket empty, as `v0.4.20`
+    through `v0.4.22` did. Thanks to
+    [@karapetyansa](https://github.com/karapetyansa) in
+    [#176](https://github.com/scottlamb/retina/pull/176).
 
 ## `v0.4.22` (2026-11-11)
 

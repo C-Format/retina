@@ -329,6 +329,11 @@ impl Sps {
         }
         let bit_depth_chroma_minus8 = bit_depth_chroma_minus8 as u8;
         let log2_max_pic_order_cnt_lsb_minus4 = r.read_ue("log2_max_pic_order_cnt_lsb_minus4")?;
+        if log2_max_pic_order_cnt_lsb_minus4 > 12 {
+            return Err(Error(
+                "log2_max_pic_order_cnt_lsb_minus4 must be in [0, 12]".to_owned(),
+            ));
+        }
         let sps_sub_layer_ordering_info_present_flag =
             r.read_bit("sps_sub_layer_ordering_info_present_flag")?;
         {
@@ -718,7 +723,7 @@ impl ProfileTierLevel {
                 let sub_layer_profile_present_flag =
                     sub_layer_present_flags & (1 << (15 - 2 * i)) != 0;
                 let sub_layer_level_present_flag =
-                    sub_layer_present_flags & (1 << (14 - 2 * i + 1)) != 0;
+                    sub_layer_present_flags & (1 << (14 - 2 * i)) != 0;
                 if sub_layer_profile_present_flag {
                     r.skip(2, "sub_layer_profile_space")?;
                     r.skip(1, "sub_layer_tier_flag")?;
@@ -875,7 +880,7 @@ impl ScalingListData {
                         let _ = r.read_se("scaling_list_dc_coef_minus8")?;
                     }
                     for _ in 0..coef_num {
-                        let _ = r.read_se("scaling_list_delta_coef");
+                        let _ = r.read_se("scaling_list_delta_coef")?;
                     }
                 }
             }
@@ -1497,6 +1502,43 @@ mod tests {
         assert_eq!(timing.time_scale(), 12);
     }
 
+    /// An out-of-range `log2_max_pic_order_cnt_lsb_minus4` is rejected rather
+    /// than overflowing when computing the `lt_ref_pic_poc_lsb_sps` length.
+    /// Found by the `h265_nal` fuzz target.
+    #[test]
+    fn parse_sps_log2_max_pic_order_cnt_lsb_out_of_range() {
+        init_logging();
+        let data = &b"\x42\xcb\x00\x23\x11\xff\xfe\xff\x2c\xff\xff\xff\x05\xc1\xff\xff\
+                      \x1f\x80\x00\x00\x03\x00\xff\xff\xff\xff\xff\x41\x00\x42\xcb\x00\
+                      \x23\x11\xff\xfe\xff\x2c\xff\xff\xff\x05\xc1\xff\xff\x1f\x80\x00\
+                      \x00\x03\x00\x00"[..];
+        let (h, bits) = split(data).unwrap();
+        assert_eq!(h.unit_type(), UnitType::SpsNut);
+        let e = Sps::from_bits(LoggingBitReader(bits)).unwrap_err();
+        assert!(
+            e.to_string().contains("log2_max_pic_order_cnt_lsb_minus4"),
+            "{e}"
+        );
+    }
+
+    /// A `scaling_list_delta_coef` read error fails the parse rather than being
+    /// ignored, which would leave the parse at a position that doesn't
+    /// correspond to the bits read. Found by the `depacketize_h265` fuzz target.
+    #[test]
+    fn parse_pps_scaling_list_error() {
+        init_logging();
+        let data = &b"\x44\x02\xc6\x41\x45\x57\x57\x57\x53\x53\x53\x53\x53\xb1\xb1\x57\
+                      \x57\x01\x01\x00\x60\x00\x03\x00\x04\x00\x00\x03\x00\x00\x03\x00\
+                      \x5a\xa0\x05\x82\xfe\xe1\x63\x6b\x92\x13\x53\x53\x53\x52\x53\x53\
+                      \x53\x53\x5d\x53\x53\x53\x53\x53\x53\x53\x53\x53\x53\x51\x53\x53\
+                      \x53\x53\x53\xad\x45\x53\x57\xa2\x57\x57\x18\x57\x57\x57\x5b\x57\
+                      \xb3\xa8\x57\x57\x57\x57\x57\x57\x00\x57\x18\x57\x57\x57\x5b"[..];
+        let (h, bits) = split(data).unwrap();
+        assert_eq!(h.unit_type(), UnitType::PpsNut);
+        let e = Pps::from_bits(LoggingBitReader(bits)).unwrap_err();
+        assert!(e.to_string().contains("scaling_list_delta_coef"), "{e}");
+    }
+
     #[test]
     fn parse_sps_with_inter_ref_pic_set_prediction_flag() {
         init_logging();
@@ -1531,6 +1573,59 @@ mod tests {
         let rfc6381_codec = sps.rfc6381_codec();
         assert_eq!(rfc6381_codec, "hvc1.1.6.H123.00");
         assert_eq!(sps.all_pixel_dimensions().unwrap().display, (1920, 1080));
+    }
+
+    /// Sub-layer profile and level info is skipped according to its own flags.
+    #[test]
+    fn profile_tier_level_sub_layers() {
+        init_logging();
+
+        // A profile with profile_idc 1, then arbitrary non-zero bytes so the
+        // data needs no emulation prevention.
+        const PROFILE: [u8; 11] = [
+            0x01, 0x60, 0x11, 0x22, 0x33, 0x90, 0x44, 0x55, 0x66, 0x77, 0x88,
+        ];
+        for sub_layer_present in [
+            [(false, false), (false, false), (false, false)],
+            [(true, false), (false, false), (false, false)],
+            [(false, false), (false, true), (false, false)],
+            [(true, false), (false, true), (true, true)],
+        ] {
+            let mut data = Vec::new();
+            data.extend_from_slice(&PROFILE);
+            data.push(93); // general_level_idc
+
+            // (sub_layer_profile_present_flag, sub_layer_level_present_flag)
+            // pairs, padded to 8 pairs with reserved_zero_2bits.
+            let mut flags = 0u16;
+            for (i, &(profile, level)) in sub_layer_present.iter().enumerate() {
+                flags |= u16::from(profile) << (15 - 2 * i);
+                flags |= u16::from(level) << (14 - 2 * i);
+            }
+            data.extend_from_slice(&flags.to_be_bytes());
+            for &(profile, level) in &sub_layer_present {
+                if profile {
+                    data.extend_from_slice(&PROFILE);
+                }
+                if level {
+                    data.push(90); // sub_layer_level_idc
+                }
+            }
+            data.push(0xab); // sentinel following the PTL.
+
+            let mut r = LoggingBitReader(h264_reader::rbsp::BitReader::new(
+                h264_reader::rbsp::ByteReader::without_skip(&data[..]),
+            ));
+            let ptl = ProfileTierLevel::from_bits(&mut r, true, 3)
+                .unwrap_or_else(|e| panic!("{sub_layer_present:?}: {e:?}"));
+            assert_eq!(ptl.general_level_idc, 93);
+            assert_eq!(ptl.profile.unwrap().general_profile_idc(), 1);
+            assert_eq!(
+                r.read::<8, u8>("sentinel").ok(),
+                Some(0xab),
+                "{sub_layer_present:?}"
+            );
+        }
     }
 
     #[test]
